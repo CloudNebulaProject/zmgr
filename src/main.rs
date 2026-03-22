@@ -1,0 +1,522 @@
+// thiserror derive generates false-positive unused_assignments warnings
+// for fields used in #[error("...{field}...")] format strings
+#![allow(unused_assignments)]
+
+mod config;
+mod error;
+mod exec;
+mod import;
+mod kdl_util;
+mod pool;
+mod publisher;
+mod template;
+mod zone;
+
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+use std::path::Path;
+
+use clap::{Parser, Subcommand};
+
+use crate::config::Config;
+use crate::error::{Result, ZmgrError};
+use crate::pool::Pool;
+use crate::publisher::Publisher;
+use crate::template::Template;
+use crate::zone::Zone;
+
+#[derive(Parser)]
+#[command(name = "zmgr", about = "illumos zone manager")]
+struct Cli {
+    /// Registry path (default: /etc/zmgr)
+    #[arg(long, default_value = "/etc/zmgr")]
+    registry: String,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Initialize the registry with default templates and pools
+    Init {
+        /// Overwrite existing registry
+        #[arg(long)]
+        force: bool,
+    },
+    /// Create a new zone
+    Create {
+        /// Zone name
+        name: String,
+        /// Template to use (default from config)
+        #[arg(short, long)]
+        template: Option<String>,
+    },
+    /// Destroy a managed zone
+    Destroy {
+        /// Zone name
+        name: String,
+    },
+    /// List managed zones
+    List,
+    /// Show zone status (registry + system state)
+    Status {
+        /// Zone name (omit for all)
+        name: Option<String>,
+    },
+    /// Import existing zones into the registry
+    Import {
+        /// Only import this specific zone
+        name: Option<String>,
+    },
+    /// Manage templates
+    Template {
+        #[command(subcommand)]
+        action: TemplateAction,
+    },
+    /// Manage IPAM pools
+    Pool {
+        #[command(subcommand)]
+        action: PoolAction,
+    },
+    /// Manage IPS publishers
+    Publisher {
+        #[command(subcommand)]
+        action: PublisherAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum TemplateAction {
+    /// List available templates
+    List,
+    /// Show template details
+    Show { name: String },
+}
+
+#[derive(Subcommand)]
+enum PoolAction {
+    /// List available pools
+    List,
+    /// Show pool details and allocations
+    Show { name: String },
+}
+
+#[derive(Subcommand)]
+enum PublisherAction {
+    /// List configured publishers
+    List,
+    /// Add a publisher
+    Add {
+        /// Publisher name (e.g., openindiana.org)
+        name: String,
+        /// Origin URL
+        origin: String,
+    },
+    /// Remove a publisher
+    Remove {
+        /// Publisher filename stem
+        name: String,
+    },
+}
+
+fn main() -> miette::Result<()> {
+    let cli = Cli::parse();
+    let registry = std::path::PathBuf::from(&cli.registry);
+
+    match cli.command {
+        Commands::Init { force } => cmd_init(&registry, force),
+        Commands::Create { name, template } => cmd_create(&registry, &name, template.as_deref()),
+        Commands::Destroy { name } => cmd_destroy(&registry, &name),
+        Commands::List => cmd_list(&registry),
+        Commands::Status { name } => cmd_status(&registry, name.as_deref()),
+        Commands::Import { name } => cmd_import(&registry, name.as_deref()),
+        Commands::Template { action } => match action {
+            TemplateAction::List => cmd_template_list(&registry),
+            TemplateAction::Show { name } => cmd_template_show(&registry, &name),
+        },
+        Commands::Pool { action } => match action {
+            PoolAction::List => cmd_pool_list(&registry),
+            PoolAction::Show { name } => cmd_pool_show(&registry, &name),
+        },
+        Commands::Publisher { action } => match action {
+            PublisherAction::List => cmd_publisher_list(&registry),
+            PublisherAction::Add { name, origin } => cmd_publisher_add(&registry, &name, &origin),
+            PublisherAction::Remove { name } => cmd_publisher_remove(&registry, &name),
+        },
+    }
+}
+
+fn cmd_init(registry: &Path, force: bool) -> Result<()> {
+    if registry.join("config.kdl").exists() && !force {
+        return Err(ZmgrError::AlreadyInitialized {
+            path: registry.display().to_string(),
+        }
+        .into());
+    }
+
+    std::fs::create_dir_all(registry).map_err(ZmgrError::Io)?;
+    std::fs::create_dir_all(registry.join("zones")).map_err(ZmgrError::Io)?;
+
+    Config::write_default(registry)?;
+    Template::write_defaults(registry)?;
+    Pool::write_defaults(registry)?;
+    Publisher::write_defaults(registry)?;
+
+    println!("Initialized zmgr registry at {}", registry.display());
+    println!("  config.kdl         — global settings");
+    println!("  templates/         — zone templates (oi, ofl)");
+    println!("  pools/             — IPAM pools (internal, ofl)");
+    println!("  publishers/        — IPS publishers (openindiana)");
+    println!("  zones/             — zone registry (empty)");
+    Ok(())
+}
+
+fn cmd_create(registry: &Path, name: &str, template_name: Option<&str>) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    if Zone::exists(registry, name) {
+        return Err(ZmgrError::ZoneExists {
+            name: name.to_string(),
+        }
+        .into());
+    }
+
+    let cfg = Config::load(registry)?;
+    let tmpl_name = template_name.unwrap_or(&cfg.default_template);
+    let tmpl = Template::load(registry, tmpl_name)?;
+    let pool = Pool::load(registry, &tmpl.pool)?;
+
+    // Allocate next free IP
+    let zones = Zone::list(registry)?;
+    let ip = pool.allocate(&zones)?;
+    let prefix_len = pool.network.prefix_len();
+    let address = format!("{ip}/{prefix_len}");
+    let vnic = format!("{name}0");
+
+    // Create VNIC
+    exec::dladm_create_vnic(&vnic, &pool.stub)?;
+
+    // Build zonecfg commands
+    let autoboot = if tmpl.autoboot { "true" } else { "false" };
+    let zonecfg_cmds = format!(
+        "create -b\n\
+         set zonepath={}/{name}\n\
+         set brand={}\n\
+         set autoboot={autoboot}\n\
+         set ip-type={}\n\
+         add net\n\
+         set physical={vnic}\n\
+         set allowed-address={address}\n\
+         set defrouter={}\n\
+         end\n\
+         verify\n\
+         commit\n",
+        cfg.zonepath_prefix, tmpl.brand, tmpl.ip_type, pool.gateway
+    );
+
+    exec::zonecfg_create(name, &zonecfg_cmds)?;
+    exec::zoneadm_install(name)?;
+
+    // Write registry entry
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let zone = Zone {
+        name: name.to_string(),
+        template: tmpl_name.to_string(),
+        address: address.clone(),
+        gateway: pool.gateway.to_string(),
+        vnic: vnic.clone(),
+        stub: pool.stub.clone(),
+        created: today,
+    };
+    zone.write(registry)?;
+
+    println!("Created zone '{name}'");
+    println!("  template:  {tmpl_name}");
+    println!("  brand:     {}", tmpl.brand);
+    println!("  address:   {address}");
+    println!("  vnic:      {vnic}");
+    println!("  gateway:   {}", pool.gateway);
+
+    if tmpl.autoboot {
+        exec::zoneadm_boot(name)?;
+        println!("  status:    booted");
+    } else {
+        println!("  status:    installed (autoboot=false)");
+        println!("  hint:      run `zoneadm -z {name} boot` to start");
+    }
+
+    Ok(())
+}
+
+fn cmd_destroy(registry: &Path, name: &str) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    let zone = Zone::load(registry, name)?;
+
+    // Halt if running (ignore errors — zone may already be halted)
+    let _ = exec::zoneadm_halt(name);
+
+    // Uninstall
+    if let Err(e) = exec::zoneadm_uninstall(name) {
+        eprintln!("warning: zoneadm uninstall: {e}");
+    }
+
+    // Delete zonecfg
+    if let Err(e) = exec::zonecfg_delete(name) {
+        eprintln!("warning: zonecfg delete: {e}");
+    }
+
+    // Delete VNIC
+    if let Err(e) = exec::dladm_delete_vnic(&zone.vnic) {
+        eprintln!("warning: dladm delete-vnic: {e}");
+    }
+
+    // Remove from registry
+    Zone::delete(registry, name)?;
+
+    println!("Destroyed zone '{name}'");
+    Ok(())
+}
+
+fn cmd_list(registry: &Path) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    let zones = Zone::list(registry)?;
+    if zones.is_empty() {
+        println!("No managed zones. Use `zmgr create <name>` or `zmgr import`.");
+        return Ok(());
+    }
+
+    println!(
+        "{:<20} {:<10} {:<20} {:<15}",
+        "NAME", "TEMPLATE", "ADDRESS", "VNIC"
+    );
+    for z in &zones {
+        println!(
+            "{:<20} {:<10} {:<20} {:<15}",
+            z.name, z.template, z.address, z.vnic
+        );
+    }
+    Ok(())
+}
+
+fn cmd_status(registry: &Path, name: Option<&str>) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    let system_zones = exec::zoneadm_list()?;
+    let registry_zones = Zone::list(registry)?;
+
+    if let Some(name) = name {
+        let reg = registry_zones.iter().find(|z| z.name == name);
+        let sys = system_zones.iter().find(|z| z.name == name);
+
+        match (reg, sys) {
+            (Some(r), Some(s)) => {
+                println!("Zone: {name}");
+                println!("  template:  {}", r.template);
+                println!("  brand:     {}", s.brand);
+                println!("  state:     {}", s.state);
+                println!("  address:   {}", r.address);
+                println!("  vnic:      {}", r.vnic);
+                println!("  path:      {}", s.path);
+                println!("  uuid:      {}", s.uuid);
+                println!("  created:   {}", r.created);
+            }
+            (Some(r), None) => {
+                println!("Zone: {name} (in registry but not on system)");
+                println!("  template:  {}", r.template);
+                println!("  address:   {}", r.address);
+            }
+            (None, Some(s)) => {
+                println!("Zone: {name} (on system but not in registry)");
+                println!("  brand:     {}", s.brand);
+                println!("  state:     {}", s.state);
+                println!("  hint:      run `zmgr import {name}` to add to registry");
+            }
+            (None, None) => {
+                return Err(ZmgrError::ZoneNotFound {
+                    name: name.to_string(),
+                }
+                .into());
+            }
+        }
+    } else {
+        println!(
+            "{:<20} {:<10} {:<12} {:<20} {:<10}",
+            "NAME", "TEMPLATE", "STATE", "ADDRESS", "REGISTRY"
+        );
+
+        let mut seen = HashSet::new();
+
+        for r in &registry_zones {
+            let state = system_zones
+                .iter()
+                .find(|s| s.name == r.name)
+                .map(|s| s.state.as_str())
+                .unwrap_or("absent");
+            println!(
+                "{:<20} {:<10} {:<12} {:<20} {:<10}",
+                r.name, r.template, state, r.address, "yes"
+            );
+            seen.insert(r.name.clone());
+        }
+
+        for s in &system_zones {
+            if !seen.contains(&s.name) && s.brand != "bhyve" {
+                println!(
+                    "{:<20} {:<10} {:<12} {:<20} {:<10}",
+                    s.name, s.brand, s.state, "-", "no"
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_import(registry: &Path, name: Option<&str>) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    let imported = import::import_zones(registry, name)?;
+
+    if imported.is_empty() {
+        if let Some(name) = name {
+            println!("Zone '{name}' not found on system or already in registry.");
+        } else {
+            println!("No new zones to import.");
+        }
+    } else {
+        for z in &imported {
+            println!("Imported zone '{z}'");
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_template_list(registry: &Path) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    let names = Template::list(registry)?;
+    if names.is_empty() {
+        println!("No templates defined.");
+        return Ok(());
+    }
+    for name in &names {
+        let tmpl = Template::load(registry, name)?;
+        println!(
+            "{:<10} brand={:<10} pool={:<10} autoboot={}",
+            name, tmpl.brand, tmpl.pool, tmpl.autoboot
+        );
+    }
+    Ok(())
+}
+
+fn cmd_template_show(registry: &Path, name: &str) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    let tmpl = Template::load(registry, name)?;
+    println!("Template: {name}");
+    println!("  brand:     {}", tmpl.brand);
+    println!("  autoboot:  {}", tmpl.autoboot);
+    println!("  ip-type:   {}", tmpl.ip_type);
+    println!("  pool:      {}", tmpl.pool);
+    Ok(())
+}
+
+fn cmd_pool_list(registry: &Path) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    let names = Pool::list(registry)?;
+    if names.is_empty() {
+        println!("No pools defined.");
+        return Ok(());
+    }
+
+    let zones = Zone::list(registry)?;
+
+    for name in &names {
+        let pool = Pool::load(registry, name)?;
+        let allocated: usize = zones
+            .iter()
+            .filter(|z| {
+                z.address
+                    .split('/')
+                    .next()
+                    .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+                    .is_some_and(|ip| pool.network.contains(&ip))
+            })
+            .count();
+        let total = u32::from(pool.range_end) - u32::from(pool.range_start) + 1;
+        println!(
+            "{:<10} network={:<18} stub={:<12} used={}/{}",
+            name, pool.network, pool.stub, allocated, total
+        );
+    }
+    Ok(())
+}
+
+fn cmd_pool_show(registry: &Path, name: &str) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    let pool = Pool::load(registry, name)?;
+    let zones = Zone::list(registry)?;
+
+    println!("Pool: {name}");
+    println!("  network:     {}", pool.network);
+    println!("  gateway:     {}", pool.gateway);
+    println!("  stub:        {}", pool.stub);
+    println!("  range:       {} - {}", pool.range_start, pool.range_end);
+
+    let allocated: Vec<&Zone> = zones
+        .iter()
+        .filter(|z| {
+            z.address
+                .split('/')
+                .next()
+                .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+                .is_some_and(|ip| pool.network.contains(&ip))
+        })
+        .collect();
+
+    if allocated.is_empty() {
+        println!("  allocations: none");
+    } else {
+        println!("  allocations:");
+        for z in &allocated {
+            println!("    {} -> {}", z.address, z.name);
+        }
+    }
+
+    Ok(())
+}
+
+fn cmd_publisher_list(registry: &Path) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    let names = Publisher::list(registry)?;
+    if names.is_empty() {
+        println!("No publishers configured.");
+        return Ok(());
+    }
+    for name in &names {
+        let pub_ = Publisher::load(registry, name)?;
+        println!("{:<30} {}", pub_.name, pub_.origin);
+    }
+    Ok(())
+}
+
+fn cmd_publisher_add(registry: &Path, name: &str, origin: &str) -> Result<()> {
+    config::ensure_initialized(registry)?;
+    Publisher::add(registry, name, origin)?;
+    println!("Added publisher '{name}' -> {origin}");
+    Ok(())
+}
+
+fn cmd_publisher_remove(registry: &Path, name: &str) -> Result<()> {
+    config::ensure_initialized(registry)?;
+    Publisher::remove(registry, name)?;
+    println!("Removed publisher '{name}'");
+    Ok(())
+}
