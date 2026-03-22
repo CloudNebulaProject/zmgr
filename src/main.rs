@@ -10,13 +10,16 @@ mod kdl_util;
 mod pool;
 mod publisher;
 mod template;
+mod validate;
 mod zone;
 
 use std::collections::HashSet;
+use std::io::{IsTerminal, Write};
 use std::net::Ipv4Addr;
 use std::path::Path;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::Shell;
 
 use crate::config::Config;
 use crate::error::{Result, ZmgrError};
@@ -26,7 +29,7 @@ use crate::template::Template;
 use crate::zone::{Zone, ZoneNet};
 
 #[derive(Parser)]
-#[command(name = "zmgr", about = "illumos zone manager")]
+#[command(name = "zmgr", version, about = "illumos zone manager")]
 struct Cli {
     /// Registry path (default: /etc/zmgr)
     #[arg(long, default_value = "/etc/zmgr")]
@@ -35,6 +38,10 @@ struct Cli {
     /// Show what would be done without executing system commands
     #[arg(long, short = 'n')]
     dry_run: bool,
+
+    /// Skip confirmation prompts (for scripting)
+    #[arg(long, short = 'y')]
+    yes: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -73,6 +80,8 @@ enum Commands {
         /// Only import this specific zone
         name: Option<String>,
     },
+    /// Validate registry configuration
+    Validate,
     /// Manage templates
     Template {
         #[command(subcommand)]
@@ -87,6 +96,11 @@ enum Commands {
     Publisher {
         #[command(subcommand)]
         action: PublisherAction,
+    },
+    /// Generate shell completions
+    Completions {
+        /// Shell to generate completions for
+        shell: Shell,
     },
 }
 
@@ -129,16 +143,18 @@ fn main() -> miette::Result<()> {
     let registry = std::path::PathBuf::from(&cli.registry);
 
     let dry_run = cli.dry_run;
+    let yes = cli.yes;
 
     match cli.command {
         Commands::Init { force } => cmd_init(&registry, force),
         Commands::Create { name, template } => {
             cmd_create(&registry, &name, template.as_deref(), dry_run)
         }
-        Commands::Destroy { name } => cmd_destroy(&registry, &name, dry_run),
+        Commands::Destroy { name } => cmd_destroy(&registry, &name, dry_run, yes),
         Commands::List => cmd_list(&registry),
         Commands::Status { name } => cmd_status(&registry, name.as_deref()),
         Commands::Import { name } => cmd_import(&registry, name.as_deref()),
+        Commands::Validate => cmd_validate(&registry),
         Commands::Template { action } => match action {
             TemplateAction::List => cmd_template_list(&registry),
             TemplateAction::Show { name } => cmd_template_show(&registry, &name),
@@ -152,8 +168,52 @@ fn main() -> miette::Result<()> {
             PublisherAction::Add { name, origin } => cmd_publisher_add(&registry, &name, &origin),
             PublisherAction::Remove { name } => cmd_publisher_remove(&registry, &name),
         },
+        Commands::Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "zmgr",
+                &mut std::io::stdout(),
+            );
+            Ok(())
+        }
     }
 }
+
+// --- Confirmation helpers ---
+
+/// Ask the user to type the zone name to confirm a destructive operation.
+/// Returns Ok(true) if confirmed, Ok(false) if declined.
+fn confirm_destroy(name: &str, zone: &Zone) -> Result<bool> {
+    if !std::io::stdin().is_terminal() {
+        eprintln!("error: destructive operation requires --yes (-y) in non-interactive mode");
+        return Ok(false);
+    }
+
+    println!("Zone '{name}' will be permanently destroyed:");
+    for net in &zone.nets {
+        println!("  net \"{}\": {} via {}", net.name, net.address, net.vnic);
+    }
+    println!();
+    println!("  - zoneadm halt + uninstall");
+    println!("  - zonecfg delete");
+    for net in &zone.nets {
+        println!("  - dladm delete-vnic {}", net.vnic);
+    }
+    println!("  - remove registry entry");
+    println!();
+    print!("Type zone name to confirm: ");
+    std::io::stdout().flush().map_err(ZmgrError::Io)?;
+
+    let mut input = String::new();
+    std::io::stdin()
+        .read_line(&mut input)
+        .map_err(ZmgrError::Io)?;
+
+    Ok(input.trim() == name)
+}
+
+// --- Commands ---
 
 fn cmd_init(registry: &Path, force: bool) -> Result<()> {
     if registry.join("config.kdl").exists() && !force {
@@ -214,13 +274,17 @@ fn cmd_create(
         let gateway = pool.gateway.to_string();
         let stub = pool.stub.clone();
 
-        zone_nets.push((tnet, pool, ZoneNet {
-            name: tnet.name.clone(),
-            address,
-            gateway,
-            vnic,
-            stub,
-        }));
+        zone_nets.push((
+            tnet,
+            pool,
+            ZoneNet {
+                name: tnet.name.clone(),
+                address,
+                gateway,
+                vnic,
+                stub,
+            },
+        ));
     }
 
     // Build zonecfg commands
@@ -282,23 +346,72 @@ fn cmd_create(
         println!();
         println!("Registry entry that would be written:");
         println!("  {}/zones/{name}.kdl", registry.display());
+        println!();
+        println!("Note: IP allocation is tentative. Actual address may differ if");
+        println!("other zones are created first.");
         return Ok(());
     }
 
+    // --- Execute with step-by-step progress ---
+
+    let total_steps = zone_nets.len() + 3 + if tmpl.autoboot { 1 } else { 0 };
+    let mut step = 0;
+
+    println!("Creating zone '{name}' (template: {tmpl_name})...");
+
+    // Track created VNICs for rollback
+    let mut created_vnics: Vec<String> = Vec::new();
+
     // Create VNICs
     for (_, _, znet) in &zone_nets {
-        exec::dladm_create_vnic(&znet.vnic, &znet.stub)?;
+        step += 1;
+        print!("  [{step}/{total_steps}] Creating VNIC {} on {}... ", znet.vnic, znet.stub);
+        std::io::stdout().flush().map_err(ZmgrError::Io)?;
+        match exec::dladm_create_vnic(&znet.vnic, &znet.stub) {
+            Ok(()) => {
+                println!("done");
+                created_vnics.push(znet.vnic.clone());
+            }
+            Err(e) => {
+                println!("FAILED");
+                print_partial_failure(name, &created_vnics, false, false);
+                return Err(e);
+            }
+        }
     }
 
-    exec::zonecfg_create(name, &zonecfg_cmds)?;
-    exec::zoneadm_install(name)?;
+    // Configure zone
+    step += 1;
+    print!("  [{step}/{total_steps}] Configuring zone via zonecfg... ");
+    std::io::stdout().flush().map_err(ZmgrError::Io)?;
+    match exec::zonecfg_create(name, &zonecfg_cmds) {
+        Ok(()) => println!("done"),
+        Err(e) => {
+            println!("FAILED");
+            print_partial_failure(name, &created_vnics, false, false);
+            return Err(e);
+        }
+    }
+
+    // Install zone
+    step += 1;
+    print!("  [{step}/{total_steps}] Installing zone (this may take a while)... ");
+    std::io::stdout().flush().map_err(ZmgrError::Io)?;
+    match exec::zoneadm_install(name) {
+        Ok(()) => println!("done"),
+        Err(e) => {
+            println!("FAILED");
+            print_partial_failure(name, &created_vnics, true, false);
+            return Err(e);
+        }
+    }
 
     // Write registry entry
+    step += 1;
+    print!("  [{step}/{total_steps}] Writing registry entry... ");
+    std::io::stdout().flush().map_err(ZmgrError::Io)?;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
-    let nets: Vec<ZoneNet> = zone_nets
-        .into_iter()
-        .map(|(_, _, znet)| znet)
-        .collect();
+    let nets: Vec<ZoneNet> = zone_nets.into_iter().map(|(_, _, znet)| znet).collect();
     let zone = Zone {
         name: name.to_string(),
         template: tmpl_name.to_string(),
@@ -306,26 +419,61 @@ fn cmd_create(
         created: today,
     };
     zone.write(registry)?;
+    println!("done");
 
-    println!("Created zone '{name}'");
-    println!("  template:  {tmpl_name}");
-    println!("  brand:     {}", tmpl.brand);
-    for net in &zone.nets {
-        println!("  net \"{}\":  {} via {} ({})", net.name, net.address, net.vnic, net.gateway);
+    // Boot if autoboot
+    if tmpl.autoboot {
+        step += 1;
+        print!("  [{step}/{total_steps}] Booting zone... ");
+        std::io::stdout().flush().map_err(ZmgrError::Io)?;
+        exec::zoneadm_boot(name)?;
+        println!("done");
     }
 
-    if tmpl.autoboot {
-        exec::zoneadm_boot(name)?;
-        println!("  status:    booted");
-    } else {
-        println!("  status:    installed (autoboot=false)");
-        println!("  hint:      run `zoneadm -z {name} boot` to start");
+    println!();
+    println!("Zone '{name}' created successfully.");
+    for net in &zone.nets {
+        println!(
+            "  net \"{}\": {} via {} (gw {})",
+            net.name, net.address, net.vnic, net.gateway
+        );
     }
 
     Ok(())
 }
 
-fn cmd_destroy(registry: &Path, name: &str, dry_run: bool) -> Result<()> {
+/// Print cleanup guidance after a partial failure during create.
+fn print_partial_failure(
+    name: &str,
+    created_vnics: &[String],
+    zone_configured: bool,
+    zone_installed: bool,
+) {
+    eprintln!();
+    eprintln!("Partial state left behind:");
+    if zone_installed {
+        eprintln!("  - zone '{name}' is installed");
+    }
+    if zone_configured {
+        eprintln!("  - zone '{name}' is configured in zonecfg");
+    }
+    for vnic in created_vnics {
+        eprintln!("  - VNIC '{vnic}' was created");
+    }
+    eprintln!();
+    eprintln!("To clean up manually:");
+    if zone_installed {
+        eprintln!("  zoneadm -z {name} uninstall -F");
+    }
+    if zone_configured {
+        eprintln!("  echo 'delete -F' | zonecfg -z {name}");
+    }
+    for vnic in created_vnics {
+        eprintln!("  dladm delete-vnic {vnic}");
+    }
+}
+
+fn cmd_destroy(registry: &Path, name: &str, dry_run: bool, yes: bool) -> Result<()> {
     config::ensure_initialized(registry)?;
 
     let zone = Zone::load(registry, name)?;
@@ -335,7 +483,7 @@ fn cmd_destroy(registry: &Path, name: &str, dry_run: bool) -> Result<()> {
         println!();
         println!("  template:  {}", zone.template);
         for net in &zone.nets {
-            println!("  net \"{}\":  {} via {}", net.name, net.address, net.vnic);
+            println!("  net \"{}\": {} via {}", net.name, net.address, net.vnic);
         }
         println!();
         println!("Commands that would be executed:");
@@ -352,30 +500,77 @@ fn cmd_destroy(registry: &Path, name: &str, dry_run: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Halt if running (ignore errors — zone may already be halted)
-    let _ = exec::zoneadm_halt(name);
+    // Require confirmation unless --yes
+    if !yes {
+        if !confirm_destroy(name, &zone)? {
+            println!("Aborted.");
+            return Ok(());
+        }
+        println!();
+    }
+
+    let vnic_count = zone.nets.len();
+    let total_steps = 3 + vnic_count + 1; // halt+uninstall+zonecfg + vnics + registry
+    let mut step = 0;
+
+    println!("Destroying zone '{name}'...");
+
+    // Halt
+    step += 1;
+    print!("  [{step}/{total_steps}] Halting zone... ");
+    std::io::stdout().flush().map_err(ZmgrError::Io)?;
+    match exec::zoneadm_halt(name) {
+        Ok(()) => println!("done"),
+        Err(_) => println!("skipped (not running)"),
+    }
 
     // Uninstall
-    if let Err(e) = exec::zoneadm_uninstall(name) {
-        eprintln!("warning: zoneadm uninstall: {e}");
+    step += 1;
+    print!("  [{step}/{total_steps}] Uninstalling zone... ");
+    std::io::stdout().flush().map_err(ZmgrError::Io)?;
+    match exec::zoneadm_uninstall(name) {
+        Ok(()) => println!("done"),
+        Err(e) => {
+            println!("warning");
+            eprintln!("    {e}");
+        }
     }
 
     // Delete zonecfg
-    if let Err(e) = exec::zonecfg_delete(name) {
-        eprintln!("warning: zonecfg delete: {e}");
+    step += 1;
+    print!("  [{step}/{total_steps}] Deleting zone configuration... ");
+    std::io::stdout().flush().map_err(ZmgrError::Io)?;
+    match exec::zonecfg_delete(name) {
+        Ok(()) => println!("done"),
+        Err(e) => {
+            println!("warning");
+            eprintln!("    {e}");
+        }
     }
 
-    // Delete all VNICs
+    // Delete VNICs
     for net in &zone.nets {
-        if let Err(e) = exec::dladm_delete_vnic(&net.vnic) {
-            eprintln!("warning: dladm delete-vnic {}: {e}", net.vnic);
+        step += 1;
+        print!("  [{step}/{total_steps}] Deleting VNIC {}... ", net.vnic);
+        std::io::stdout().flush().map_err(ZmgrError::Io)?;
+        match exec::dladm_delete_vnic(&net.vnic) {
+            Ok(()) => println!("done"),
+            Err(e) => {
+                println!("warning");
+                eprintln!("    {e}");
+            }
         }
     }
 
     // Remove from registry
+    step += 1;
+    print!("  [{step}/{total_steps}] Removing registry entry... ");
+    std::io::stdout().flush().map_err(ZmgrError::Io)?;
     Zone::delete(registry, name)?;
+    println!("done");
 
-    println!("Destroyed zone '{name}'");
+    println!();
+    println!("Zone '{name}' destroyed.");
     Ok(())
 }
 
@@ -469,7 +664,8 @@ fn cmd_status(registry: &Path, name: Option<&str>) -> Result<()> {
             let addrs: Vec<&str> = r.nets.iter().map(|n| n.address.as_str()).collect();
             println!(
                 "{:<20} {:<10} {:<12} {:<10} {}",
-                r.name, r.template, state, "yes", addrs.join(", ")
+                r.name, r.template, state, "yes",
+                addrs.join(", ")
             );
             seen.insert(r.name.clone());
         }
@@ -504,6 +700,18 @@ fn cmd_import(registry: &Path, name: Option<&str>) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn cmd_validate(registry: &Path) -> Result<()> {
+    config::ensure_initialized(registry)?;
+
+    println!("Validating registry at {}...", registry.display());
+    let ok = validate::run(registry)?;
+
+    if !ok {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -587,7 +795,6 @@ fn cmd_pool_show(registry: &Path, name: &str) -> Result<()> {
     println!("  stub:        {}", pool.stub);
     println!("  addresses:   {}", pool.source_description());
 
-    // Find allocations: zone nets whose IP falls in this pool
     let mut allocations = Vec::new();
     for z in &zones {
         for net in &z.nets {
