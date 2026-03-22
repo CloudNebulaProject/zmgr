@@ -20,17 +20,20 @@ The original VM scripts create ZFS volumes (`zfs create -V`). zmgr doesn't manag
 ### No Cloud-Init / Sysding Integration
 The VM scripts generate cloud-init configs (user-data, meta-data, network-config). Zones don't use cloud-init but could benefit from sysding config generation for first-boot setup (hostname, SSH keys, networking).
 
-### No Dry-Run Mode
-`zmgr create --dry-run` could show what would happen without executing system commands. Useful for validation.
-
 ### No VNIC Naming Customization
-VNICs are always `<zonename>0`. Could support custom VNIC naming patterns.
+VNICs are always `<zonename><index>`. Could support custom VNIC naming patterns per net.
 
 ### Import Matching is Best-Effort
 Import matches zones to templates by brand and IPs to pools by network containment. Zones with unusual configs may get poor matches. Manual editing of the resulting KDL files may be needed.
 
 ### No IPv6 Support
 IPAM only handles IPv4 pools. Could extend to dual-stack.
+
+## Resolved
+
+- ~~No Dry-Run Mode~~ — Implemented: `--dry-run` / `-n` flag on create and destroy
+- ~~Single network per zone~~ — Implemented: templates define multiple `net` blocks, each referencing a pool
+- ~~No public/hoster IP support~~ — Implemented: pools support explicit address lists in addition to contiguous ranges
 
 ## Future Considerations
 

@@ -23,7 +23,7 @@ use crate::error::{Result, ZmgrError};
 use crate::pool::Pool;
 use crate::publisher::Publisher;
 use crate::template::Template;
-use crate::zone::Zone;
+use crate::zone::{Zone, ZoneNet};
 
 #[derive(Parser)]
 #[command(name = "zmgr", about = "illumos zone manager")]
@@ -173,8 +173,8 @@ fn cmd_init(registry: &Path, force: bool) -> Result<()> {
 
     println!("Initialized zmgr registry at {}", registry.display());
     println!("  config.kdl         — global settings");
-    println!("  templates/         — zone templates (oi, ofl)");
-    println!("  pools/             — IPAM pools (internal, ofl)");
+    println!("  templates/         — zone templates (oi, ofl, router)");
+    println!("  pools/             — IPAM pools (internal, ofl, public)");
     println!("  publishers/        — IPS publishers (openindiana)");
     println!("  zones/             — zone registry (empty)");
     Ok(())
@@ -198,47 +198,76 @@ fn cmd_create(
     let cfg = Config::load(registry)?;
     let tmpl_name = template_name.unwrap_or(&cfg.default_template);
     let tmpl = Template::load(registry, tmpl_name)?;
-    let pool = Pool::load(registry, &tmpl.pool)?;
 
-    // Allocate next free IP
+    // Collect all allocated IPs across all zones
     let zones = Zone::list(registry)?;
-    let ip = pool.allocate(&zones)?;
-    let prefix_len = pool.network.prefix_len();
-    let address = format!("{ip}/{prefix_len}");
-    let vnic = format!("{name}0");
+    let used_ips = Zone::all_allocated_ips(&zones);
+
+    // Resolve each network attachment: load pool, allocate IP, name VNIC
+    let mut zone_nets = Vec::new();
+    for (idx, tnet) in tmpl.nets.iter().enumerate() {
+        let pool = Pool::load(registry, &tnet.pool)?;
+        let ip = pool.allocate(&used_ips)?;
+        let prefix_len = pool.network.prefix_len();
+        let address = format!("{ip}/{prefix_len}");
+        let vnic = format!("{name}{idx}");
+        let gateway = pool.gateway.to_string();
+        let stub = pool.stub.clone();
+
+        zone_nets.push((tnet, pool, ZoneNet {
+            name: tnet.name.clone(),
+            address,
+            gateway,
+            vnic,
+            stub,
+        }));
+    }
 
     // Build zonecfg commands
     let autoboot = if tmpl.autoboot { "true" } else { "false" };
-    let zonecfg_cmds = format!(
+    let mut zonecfg_cmds = format!(
         "create -b\n\
          set zonepath={}/{name}\n\
          set brand={}\n\
          set autoboot={autoboot}\n\
-         set ip-type={}\n\
-         add net\n\
-         set physical={vnic}\n\
-         set allowed-address={address}\n\
-         set defrouter={}\n\
-         end\n\
-         verify\n\
-         commit\n",
-        cfg.zonepath_prefix, tmpl.brand, tmpl.ip_type, pool.gateway
+         set ip-type={}\n",
+        cfg.zonepath_prefix, tmpl.brand, tmpl.ip_type
     );
+
+    for (_, _, znet) in &zone_nets {
+        zonecfg_cmds.push_str(&format!(
+            "add net\n\
+             set physical={}\n\
+             set allowed-address={}\n\
+             set defrouter={}\n\
+             end\n",
+            znet.vnic, znet.address, znet.gateway
+        ));
+    }
+
+    zonecfg_cmds.push_str("verify\ncommit\n");
 
     if dry_run {
         println!("[dry-run] Would create zone '{name}'");
         println!();
         println!("  template:  {tmpl_name}");
         println!("  brand:     {}", tmpl.brand);
-        println!("  address:   {address}");
-        println!("  vnic:      {vnic} (on stub {})", pool.stub);
-        println!("  gateway:   {}", pool.gateway);
         println!("  zonepath:  {}/{name}", cfg.zonepath_prefix);
         println!("  autoboot:  {}", tmpl.autoboot);
+        println!("  networks:  {}", zone_nets.len());
+        println!();
+        for (tnet, pool, znet) in &zone_nets {
+            println!("  net \"{}\" (pool: {})", tnet.name, tnet.pool);
+            println!("    address: {}", znet.address);
+            println!("    gateway: {}", znet.gateway);
+            println!("    vnic:    {} (on stub {})", znet.vnic, pool.stub);
+        }
         println!();
         println!("Commands that would be executed:");
         println!();
-        println!("  dladm create-vnic -l {} {vnic}", pool.stub);
+        for (_, pool, znet) in &zone_nets {
+            println!("  dladm create-vnic -l {} {}", pool.stub, znet.vnic);
+        }
         println!();
         println!("  zonecfg -z {name} <<EOF");
         for line in zonecfg_cmds.lines() {
@@ -256,21 +285,24 @@ fn cmd_create(
         return Ok(());
     }
 
-    // Create VNIC
-    exec::dladm_create_vnic(&vnic, &pool.stub)?;
+    // Create VNICs
+    for (_, _, znet) in &zone_nets {
+        exec::dladm_create_vnic(&znet.vnic, &znet.stub)?;
+    }
 
     exec::zonecfg_create(name, &zonecfg_cmds)?;
     exec::zoneadm_install(name)?;
 
     // Write registry entry
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let nets: Vec<ZoneNet> = zone_nets
+        .into_iter()
+        .map(|(_, _, znet)| znet)
+        .collect();
     let zone = Zone {
         name: name.to_string(),
         template: tmpl_name.to_string(),
-        address: address.clone(),
-        gateway: pool.gateway.to_string(),
-        vnic: vnic.clone(),
-        stub: pool.stub.clone(),
+        nets,
         created: today,
     };
     zone.write(registry)?;
@@ -278,9 +310,9 @@ fn cmd_create(
     println!("Created zone '{name}'");
     println!("  template:  {tmpl_name}");
     println!("  brand:     {}", tmpl.brand);
-    println!("  address:   {address}");
-    println!("  vnic:      {vnic}");
-    println!("  gateway:   {}", pool.gateway);
+    for net in &zone.nets {
+        println!("  net \"{}\":  {} via {} ({})", net.name, net.address, net.vnic, net.gateway);
+    }
 
     if tmpl.autoboot {
         exec::zoneadm_boot(name)?;
@@ -302,15 +334,18 @@ fn cmd_destroy(registry: &Path, name: &str, dry_run: bool) -> Result<()> {
         println!("[dry-run] Would destroy zone '{name}'");
         println!();
         println!("  template:  {}", zone.template);
-        println!("  address:   {}", zone.address);
-        println!("  vnic:      {}", zone.vnic);
+        for net in &zone.nets {
+            println!("  net \"{}\":  {} via {}", net.name, net.address, net.vnic);
+        }
         println!();
         println!("Commands that would be executed:");
         println!();
         println!("  zoneadm -z {name} halt");
         println!("  zoneadm -z {name} uninstall -F");
         println!("  zonecfg -z {name} delete -F");
-        println!("  dladm delete-vnic {}", zone.vnic);
+        for net in &zone.nets {
+            println!("  dladm delete-vnic {}", net.vnic);
+        }
         println!();
         println!("Registry entry that would be removed:");
         println!("  {}/zones/{name}.kdl", registry.display());
@@ -330,9 +365,11 @@ fn cmd_destroy(registry: &Path, name: &str, dry_run: bool) -> Result<()> {
         eprintln!("warning: zonecfg delete: {e}");
     }
 
-    // Delete VNIC
-    if let Err(e) = exec::dladm_delete_vnic(&zone.vnic) {
-        eprintln!("warning: dladm delete-vnic: {e}");
+    // Delete all VNICs
+    for net in &zone.nets {
+        if let Err(e) = exec::dladm_delete_vnic(&net.vnic) {
+            eprintln!("warning: dladm delete-vnic {}: {e}", net.vnic);
+        }
     }
 
     // Remove from registry
@@ -352,13 +389,17 @@ fn cmd_list(registry: &Path) -> Result<()> {
     }
 
     println!(
-        "{:<20} {:<10} {:<20} {:<15}",
-        "NAME", "TEMPLATE", "ADDRESS", "VNIC"
+        "{:<20} {:<10} {:<10} {}",
+        "NAME", "TEMPLATE", "NETS", "ADDRESSES"
     );
     for z in &zones {
+        let addrs: Vec<&str> = z.nets.iter().map(|n| n.address.as_str()).collect();
         println!(
-            "{:<20} {:<10} {:<20} {:<15}",
-            z.name, z.template, z.address, z.vnic
+            "{:<20} {:<10} {:<10} {}",
+            z.name,
+            z.template,
+            z.nets.len(),
+            addrs.join(", ")
         );
     }
     Ok(())
@@ -380,16 +421,23 @@ fn cmd_status(registry: &Path, name: Option<&str>) -> Result<()> {
                 println!("  template:  {}", r.template);
                 println!("  brand:     {}", s.brand);
                 println!("  state:     {}", s.state);
-                println!("  address:   {}", r.address);
-                println!("  vnic:      {}", r.vnic);
                 println!("  path:      {}", s.path);
                 println!("  uuid:      {}", s.uuid);
                 println!("  created:   {}", r.created);
+                println!("  networks:");
+                for net in &r.nets {
+                    println!(
+                        "    {:<12} {} via {} (gw {})",
+                        net.name, net.address, net.vnic, net.gateway
+                    );
+                }
             }
             (Some(r), None) => {
                 println!("Zone: {name} (in registry but not on system)");
                 println!("  template:  {}", r.template);
-                println!("  address:   {}", r.address);
+                for net in &r.nets {
+                    println!("    {:<12} {}", net.name, net.address);
+                }
             }
             (None, Some(s)) => {
                 println!("Zone: {name} (on system but not in registry)");
@@ -406,8 +454,8 @@ fn cmd_status(registry: &Path, name: Option<&str>) -> Result<()> {
         }
     } else {
         println!(
-            "{:<20} {:<10} {:<12} {:<20} {:<10}",
-            "NAME", "TEMPLATE", "STATE", "ADDRESS", "REGISTRY"
+            "{:<20} {:<10} {:<12} {:<10} {}",
+            "NAME", "TEMPLATE", "STATE", "REGISTRY", "ADDRESSES"
         );
 
         let mut seen = HashSet::new();
@@ -418,9 +466,10 @@ fn cmd_status(registry: &Path, name: Option<&str>) -> Result<()> {
                 .find(|s| s.name == r.name)
                 .map(|s| s.state.as_str())
                 .unwrap_or("absent");
+            let addrs: Vec<&str> = r.nets.iter().map(|n| n.address.as_str()).collect();
             println!(
-                "{:<20} {:<10} {:<12} {:<20} {:<10}",
-                r.name, r.template, state, r.address, "yes"
+                "{:<20} {:<10} {:<12} {:<10} {}",
+                r.name, r.template, state, "yes", addrs.join(", ")
             );
             seen.insert(r.name.clone());
         }
@@ -428,8 +477,8 @@ fn cmd_status(registry: &Path, name: Option<&str>) -> Result<()> {
         for s in &system_zones {
             if !seen.contains(&s.name) && s.brand != "bhyve" {
                 println!(
-                    "{:<20} {:<10} {:<12} {:<20} {:<10}",
-                    s.name, s.brand, s.state, "-", "no"
+                    "{:<20} {:<10} {:<12} {:<10} {}",
+                    s.name, s.brand, s.state, "no", "-"
                 );
             }
         }
@@ -468,9 +517,17 @@ fn cmd_template_list(registry: &Path) -> Result<()> {
     }
     for name in &names {
         let tmpl = Template::load(registry, name)?;
+        let net_desc: Vec<String> = tmpl
+            .nets
+            .iter()
+            .map(|n| format!("{}:{}", n.name, n.pool))
+            .collect();
         println!(
-            "{:<10} brand={:<10} pool={:<10} autoboot={}",
-            name, tmpl.brand, tmpl.pool, tmpl.autoboot
+            "{:<10} brand={:<10} nets={:<25} autoboot={}",
+            name,
+            tmpl.brand,
+            net_desc.join(","),
+            tmpl.autoboot
         );
     }
     Ok(())
@@ -484,7 +541,10 @@ fn cmd_template_show(registry: &Path, name: &str) -> Result<()> {
     println!("  brand:     {}", tmpl.brand);
     println!("  autoboot:  {}", tmpl.autoboot);
     println!("  ip-type:   {}", tmpl.ip_type);
-    println!("  pool:      {}", tmpl.pool);
+    println!("  networks:");
+    for net in &tmpl.nets {
+        println!("    {:<12} pool={}", net.name, net.pool);
+    }
     Ok(())
 }
 
@@ -498,20 +558,15 @@ fn cmd_pool_list(registry: &Path) -> Result<()> {
     }
 
     let zones = Zone::list(registry)?;
+    let used_ips = Zone::all_allocated_ips(&zones);
 
     for name in &names {
         let pool = Pool::load(registry, name)?;
-        let allocated: usize = zones
+        let allocated = used_ips
             .iter()
-            .filter(|z| {
-                z.address
-                    .split('/')
-                    .next()
-                    .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
-                    .is_some_and(|ip| pool.network.contains(&ip))
-            })
+            .filter(|ip| pool.network.contains(*ip))
             .count();
-        let total = u32::from(pool.range_end) - u32::from(pool.range_start) + 1;
+        let total = pool.total_addresses();
         println!(
             "{:<10} network={:<18} stub={:<12} used={}/{}",
             name, pool.network, pool.stub, allocated, total
@@ -530,25 +585,31 @@ fn cmd_pool_show(registry: &Path, name: &str) -> Result<()> {
     println!("  network:     {}", pool.network);
     println!("  gateway:     {}", pool.gateway);
     println!("  stub:        {}", pool.stub);
-    println!("  range:       {} - {}", pool.range_start, pool.range_end);
+    println!("  addresses:   {}", pool.source_description());
 
-    let allocated: Vec<&Zone> = zones
-        .iter()
-        .filter(|z| {
-            z.address
+    // Find allocations: zone nets whose IP falls in this pool
+    let mut allocations = Vec::new();
+    for z in &zones {
+        for net in &z.nets {
+            if let Some(ip) = net
+                .address
                 .split('/')
                 .next()
-                .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
-                .is_some_and(|ip| pool.network.contains(&ip))
-        })
-        .collect();
+                .and_then(|s| s.parse::<Ipv4Addr>().ok())
+            {
+                if pool.network.contains(&ip) {
+                    allocations.push((&z.name, &net.name, &net.address));
+                }
+            }
+        }
+    }
 
-    if allocated.is_empty() {
+    if allocations.is_empty() {
         println!("  allocations: none");
     } else {
         println!("  allocations:");
-        for z in &allocated {
-            println!("    {} -> {}", z.address, z.name);
+        for (zone_name, net_name, addr) in &allocations {
+            println!("    {addr} -> {zone_name} ({net_name})");
         }
     }
 

@@ -1,16 +1,24 @@
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 use crate::error::{Result, ZmgrError};
 use crate::kdl_util;
 
-/// A managed zone registry entry.
-pub struct Zone {
+/// A network attachment in a zone registry entry.
+pub struct ZoneNet {
+    /// Logical name (matches the template net name).
     pub name: String,
-    pub template: String,
     pub address: String,
     pub gateway: String,
     pub vnic: String,
     pub stub: String,
+}
+
+/// A managed zone registry entry.
+pub struct Zone {
+    pub name: String,
+    pub template: String,
+    pub nets: Vec<ZoneNet>,
     pub created: String,
 }
 
@@ -51,20 +59,64 @@ impl Zone {
             context: ctx.clone(),
         })?;
 
+        let template = kdl_util::get_string(children, "template").unwrap_or_default();
+        let created = kdl_util::get_string(children, "created").unwrap_or_default();
+
+        // Parse net blocks
+        let mut nets = Vec::new();
+        for node in children.nodes() {
+            if node.name().to_string() == "net" {
+                let net_name = node
+                    .entries()
+                    .first()
+                    .and_then(|e| e.value().as_string())
+                    .unwrap_or("default")
+                    .to_string();
+
+                let net_children = node.children();
+                let (address, gateway, vnic, stub) = if let Some(nc) = net_children {
+                    (
+                        kdl_util::get_string(nc, "address").unwrap_or_default(),
+                        kdl_util::get_string(nc, "gateway").unwrap_or_default(),
+                        kdl_util::get_string(nc, "vnic").unwrap_or_default(),
+                        kdl_util::get_string(nc, "stub").unwrap_or_default(),
+                    )
+                } else {
+                    Default::default()
+                };
+
+                nets.push(ZoneNet {
+                    name: net_name,
+                    address,
+                    gateway,
+                    vnic,
+                    stub,
+                });
+            }
+        }
+
+        // Backward compat: flat address/vnic/stub/gateway fields (single net)
+        if nets.is_empty() {
+            let address = kdl_util::get_string(children, "address").unwrap_or_default();
+            let gateway = kdl_util::get_string(children, "gateway").unwrap_or_default();
+            let vnic = kdl_util::get_string(children, "vnic").unwrap_or_default();
+            let stub = kdl_util::get_string(children, "stub").unwrap_or_default();
+            if !address.is_empty() || !vnic.is_empty() {
+                nets.push(ZoneNet {
+                    name: "default".to_string(),
+                    address,
+                    gateway,
+                    vnic,
+                    stub,
+                });
+            }
+        }
+
         Ok(Zone {
-            name: name.clone(),
-            template: kdl_util::get_string(children, "template")
-                .unwrap_or_default(),
-            address: kdl_util::get_string(children, "address")
-                .unwrap_or_default(),
-            gateway: kdl_util::get_string(children, "gateway")
-                .unwrap_or_default(),
-            vnic: kdl_util::get_string(children, "vnic")
-                .unwrap_or_default(),
-            stub: kdl_util::get_string(children, "stub")
-                .unwrap_or_default(),
-            created: kdl_util::get_string(children, "created")
-                .unwrap_or_default(),
+            name,
+            template,
+            nets,
+            created,
         })
     }
 
@@ -73,18 +125,20 @@ impl Zone {
         let dir = registry.join("zones");
         std::fs::create_dir_all(&dir).map_err(ZmgrError::Io)?;
         let path = dir.join(format!("{}.kdl", self.name));
-        let content = format!(
-            r#"zone "{}" {{
-  template "{}"
-  address "{}"
-  gateway "{}"
-  vnic "{}"
-  stub "{}"
-  created "{}"
-}}
-"#,
-            self.name, self.template, self.address, self.gateway, self.vnic, self.stub, self.created
-        );
+
+        let mut content = format!("zone \"{}\" {{\n", self.name);
+        content.push_str(&format!("  template \"{}\"\n", self.template));
+        content.push_str(&format!("  created \"{}\"\n", self.created));
+        for net in &self.nets {
+            content.push_str(&format!("  net \"{}\" {{\n", net.name));
+            content.push_str(&format!("    address \"{}\"\n", net.address));
+            content.push_str(&format!("    gateway \"{}\"\n", net.gateway));
+            content.push_str(&format!("    vnic \"{}\"\n", net.vnic));
+            content.push_str(&format!("    stub \"{}\"\n", net.stub));
+            content.push_str("  }\n");
+        }
+        content.push_str("}\n");
+
         std::fs::write(&path, content).map_err(ZmgrError::Io)?;
         Ok(())
     }
@@ -119,6 +173,20 @@ impl Zone {
         }
         zones.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(zones)
+    }
+
+    /// Collect all allocated IPs across all zones' nets.
+    pub fn all_allocated_ips(zones: &[Zone]) -> Vec<Ipv4Addr> {
+        zones
+            .iter()
+            .flat_map(|z| &z.nets)
+            .filter_map(|net| {
+                net.address
+                    .split('/')
+                    .next()
+                    .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+            })
+            .collect()
     }
 
     /// Check if a zone exists in the registry.

@@ -4,7 +4,7 @@ use crate::error::Result;
 use crate::exec;
 use crate::pool::Pool;
 use crate::template::Template;
-use crate::zone::Zone;
+use crate::zone::{Zone, ZoneNet};
 
 /// Import existing zones from the system into the registry.
 ///
@@ -45,27 +45,16 @@ pub fn import_zones(registry: &Path, filter_name: Option<&str>) -> Result<Vec<St
             }
         };
 
-        // Parse zonecfg info output
-        let address = parse_zonecfg_field(&info, "allowed-address:")
-            .unwrap_or_default();
-        let vnic = parse_zonecfg_field(&info, "physical:")
-            .unwrap_or_else(|| format!("{}0", entry.name));
-        let gateway = parse_zonecfg_field(&info, "defrouter:")
-            .unwrap_or_default();
+        // Parse all network interfaces from zonecfg info
+        let nets = parse_zonecfg_nets(&info, &entry.name, &pools, registry);
 
         // Match to a template by brand
         let template = match_template(&entry.brand, &templates, registry);
 
-        // Match to a pool by finding which pool's network contains the address
-        let stub = match_pool_stub(&address, &pools, registry);
-
         let zone = Zone {
             name: entry.name.clone(),
             template: template.unwrap_or_else(|| entry.brand.clone()),
-            address,
-            gateway,
-            vnic,
-            stub: stub.unwrap_or_default(),
+            nets,
             created: String::new(), // unknown for imported zones
         };
 
@@ -76,19 +65,100 @@ pub fn import_zones(registry: &Path, filter_name: Option<&str>) -> Result<Vec<St
     Ok(imported)
 }
 
-/// Parse a field from `zonecfg info` output.
-/// Lines look like: `\tset allowed-address=10.1.0.5/24` or `\tallowed-address: 10.1.0.5/24`
-fn parse_zonecfg_field(info: &str, field: &str) -> Option<String> {
+/// Parse network interfaces from `zonecfg info` output.
+///
+/// zonecfg info outputs net blocks like:
+/// ```text
+/// net:
+///     allowed-address: 10.1.0.5/24
+///     physical: myzone0
+///     defrouter: 10.1.0.1
+/// ```
+fn parse_zonecfg_nets(
+    info: &str,
+    zone_name: &str,
+    pool_names: &[String],
+    registry: &Path,
+) -> Vec<ZoneNet> {
+    let mut nets = Vec::new();
+    let mut in_net = false;
+    let mut address = String::new();
+    let mut physical = String::new();
+    let mut defrouter = String::new();
+
     for line in info.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(field) {
-            let value = rest.trim().trim_matches('"');
-            if !value.is_empty() {
-                return Some(value.to_string());
+
+        if trimmed == "net:" {
+            // Flush previous net if we had one
+            if in_net && (!address.is_empty() || !physical.is_empty()) {
+                let stub = match_pool_stub(&address, pool_names, registry);
+                nets.push(ZoneNet {
+                    name: format!("net{}", nets.len()),
+                    address: address.clone(),
+                    gateway: defrouter.clone(),
+                    vnic: physical.clone(),
+                    stub: stub.unwrap_or_default(),
+                });
+            }
+            in_net = true;
+            address.clear();
+            physical.clear();
+            defrouter.clear();
+            continue;
+        }
+
+        // A new non-net section ends the net block
+        if !trimmed.starts_with('[') && trimmed.ends_with(':') && trimmed != "net:" {
+            if in_net && (!address.is_empty() || !physical.is_empty()) {
+                let stub = match_pool_stub(&address, pool_names, registry);
+                nets.push(ZoneNet {
+                    name: format!("net{}", nets.len()),
+                    address: address.clone(),
+                    gateway: defrouter.clone(),
+                    vnic: physical.clone(),
+                    stub: stub.unwrap_or_default(),
+                });
+            }
+            in_net = false;
+            continue;
+        }
+
+        if in_net {
+            if let Some(val) = trimmed.strip_prefix("allowed-address:") {
+                address = val.trim().trim_matches('"').to_string();
+            } else if let Some(val) = trimmed.strip_prefix("physical:") {
+                physical = val.trim().trim_matches('"').to_string();
+            } else if let Some(val) = trimmed.strip_prefix("defrouter:") {
+                defrouter = val.trim().trim_matches('"').to_string();
             }
         }
     }
-    None
+
+    // Flush last net block
+    if in_net && (!address.is_empty() || !physical.is_empty()) {
+        let stub = match_pool_stub(&address, pool_names, registry);
+        nets.push(ZoneNet {
+            name: format!("net{}", nets.len()),
+            address,
+            gateway: defrouter,
+            vnic: physical,
+            stub: stub.unwrap_or_default(),
+        });
+    }
+
+    // If no nets found, create a placeholder
+    if nets.is_empty() {
+        nets.push(ZoneNet {
+            name: "default".to_string(),
+            address: String::new(),
+            gateway: String::new(),
+            vnic: format!("{zone_name}0"),
+            stub: String::new(),
+        });
+    }
+
+    nets
 }
 
 /// Match a brand to a template name.
