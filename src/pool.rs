@@ -276,7 +276,8 @@ impl Pool {
         // Example public pool with explicit address list
         std::fs::write(
             dir.join("public.kdl"),
-            r#"// Public addresses from hoster — list each usable IP
+            r#"// Example public pool — replace with your hoster's actual addresses
+// 203.0.113.0/28 is RFC 5737 documentation range, not routable
 pool "public" {
   network "203.0.113.0/28"
   gateway "203.0.113.1"

@@ -46,16 +46,28 @@ pub fn import_zones(registry: &Path, filter_name: Option<&str>) -> Result<Vec<St
         };
 
         // Parse all network interfaces from zonecfg info
-        let nets = parse_zonecfg_nets(&info, &entry.name, &pools, registry);
+        let mut nets = parse_zonecfg_nets(&info, &entry.name, &pools, registry);
 
         // Match to a template by brand
-        let template = match_template(&entry.brand, &templates, registry);
+        let template_name = match_template(&entry.brand, &templates, registry);
 
+        // Try to use template net names if we matched a template
+        if let Some(ref tname) = template_name {
+            if let Ok(tmpl) = crate::template::Template::load(registry, tname) {
+                if tmpl.nets.len() == nets.len() {
+                    for (i, tnet) in tmpl.nets.iter().enumerate() {
+                        nets[i].name = tnet.name.clone();
+                    }
+                }
+            }
+        }
+
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         let zone = Zone {
             name: entry.name.clone(),
-            template: template.unwrap_or_else(|| entry.brand.clone()),
+            template: template_name.unwrap_or_else(|| entry.brand.clone()),
             nets,
-            created: String::new(), // unknown for imported zones
+            created: today,
         };
 
         zone.write(registry)?;

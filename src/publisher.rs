@@ -92,13 +92,35 @@ impl Publisher {
         Ok(())
     }
 
-    /// Remove a publisher by filename stem.
+    /// Remove a publisher by filename stem or publisher name.
     pub fn remove(registry: &Path, name: &str) -> Result<()> {
         let dir = registry.join("publishers");
+
+        // Try exact filename stem first
         let path = dir.join(format!("{name}.kdl"));
         if path.exists() {
             std::fs::remove_file(&path).map_err(ZmgrError::Io)?;
+            return Ok(());
         }
+
+        // Try matching by publisher name inside the KDL files
+        if dir.exists() {
+            for entry in std::fs::read_dir(&dir).map_err(ZmgrError::Io)? {
+                let entry = entry.map_err(ZmgrError::Io)?;
+                let fpath = entry.path();
+                if fpath.extension().is_some_and(|e| e == "kdl") {
+                    if let Some(stem) = fpath.file_stem() {
+                        if let Ok(pub_) = Publisher::load(registry, &stem.to_string_lossy()) {
+                            if pub_.name == name {
+                                std::fs::remove_file(&fpath).map_err(ZmgrError::Io)?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
